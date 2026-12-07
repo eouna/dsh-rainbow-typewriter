@@ -74,6 +74,34 @@ git clone https://github.com/eouna/dsh-rainbow-typewriter.git
 
 点「停止生成」后，正在播放的打字机立即给出全文并停止，限速模式也不会继续把积压的字走完；粒子与传输线条同时收尾。
 
+## 对外接口
+
+其它插件或页面脚本可以控制「文字传输线」的开关与起点，不需要改本插件代码。
+
+- 服务名：`rainbow-typewriter`（与包名一致）。插件里用 `const api = ctx.get('rainbow-typewriter')`；同一页面的普通脚本用 `window.__rainbowTypewriter`，两者是同一个对象。
+- 坐标一律是**视口 CSS 像素**，左上角为原点，和 `shell.overlay` 画布一致。
+
+| 方法 | 返回 | 说明 |
+| --- | --- | --- |
+| `state()` | `{ enabled, origin }` | `enabled` 为 `true`/`false`/`null`（`null` = 跟随设置），`origin` 为 `{ x, y }` 或 `null` |
+| `setEnabled(enabled)` | 状态 + `ok` | `true` 强制开、`false` 强制关、`null` 恢复跟随设置 |
+| `setStartPoint(point)` | 状态 + `ok` | 起点固定为 `{ x, y }`；传 `null` 恢复从桌宠出发；非有限数返回 `{ ok: false, error }` 且不改变现状 |
+| `setFlowEnabled` / `setFlowStartPoint` | 状态 + `ok` | 上面两个方法的语义化别名 |
+| `subscribe(fn)` | 取消订阅函数 | 开关或起点变化时回调最新状态 |
+| `version` | `1` | 接口版本号 |
+
+外部设置只在本次页面会话内生效，刷新页面后恢复为「跟随设置页」；需要持久化请由调用方自己保存并重新设置。
+
+```js
+const api = ctx.get('rainbow-typewriter');
+if (api) {
+  api.setStartPoint({ x: 24, y: 120 }); // 线条固定从屏幕左侧出发
+  api.setEnabled(true);                 // 即使没装 DSH-PET 也画线
+}
+```
+
+优先级：`setEnabled(false)` 最高，完全停线；`setEnabled(true)` 或设置了固定起点都会画线（固定起点不依赖桌宠）；两者都没设置时，跟随设置页里的「与 DSH-PET 联动」。
+
 ## 原理与扩展点
 
 - **插槽**：DSH 的聊天正文没有可包裹的插槽，所以本插件替换 `conversation.chat.node` 的 `assistant-step` 渲染器（`priority: -100`，内置是 0，keyed 槽数值最低者渲染）。这意味着内置的助手气泡渲染会被本插件接管；渲染失败时 `RenderGuard` 兜底为纯文本，不会白屏。

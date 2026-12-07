@@ -33,6 +33,7 @@
 - 落点要**预判但有上限**：按实测速度 `rateRef.cps`（每 120ms 用 `shown` 增量估算，6–600 字/秒）乘 `FLOW_LEAD_MS`（650ms）算出距离后，**必须夹到 1–3 个字宽**（`ahead = clamp(1, 3, round(cps*650/1000))`）。用户明确要求「同一时刻只有最新一根线条领先当前输出 1–3 个字位，其余线条不得比最右边那根更靠右」——超调会被投诉成「线条太靠前」。跨行仍按容器真实布局折回：`getComputedStyle` 取左右 `padding` 与 `line-height`，当前行放不下时先扣本行剩余字数，再按每行字数换算目标行与行内偏移，`y` 用真实行高下移并夹在容器底部。`FLOW_FLIGHT` / `FLOW_DROP` 供 `emit` 的飞行与下落时序使用，必须保持有限数字：曾经 `flight: 300,` 被注释吞掉，`token.flight` 变 `undefined`，`t = elapsed / undefined` 得 `NaN`，整条曲线静默不画。
 - UI 颜色只用主题变量 `--dsw-alias-*`；可见文案走 Client locale 服务 `ctx.locale.register(ns, {...})` + `ctx.locale.bind(ns)`，不要硬编码在组件里。
 - 设置页的「预览打字机效果」按钮复用 `TypewriterMarkdown` 并传 `fromStart: true`（`useState(fromStart ? 0 : text.length)`，聊天里挂载即全文，预览要的是从头播）；预览的 `link` 固定为 `false`，不能把桌面宠物牵进设置页；示例正文是 `PREVIEW_TEXT` 常量（约 400 字，含标题/段落/加粗/列表/引用/代码块），并且必须传 `streaming: false` + `speedOn: true`（正文一开始就完整，走流式分支会被积压步长瞬间补完），速度用 `settings.speedControl ? settings.speedCps : 40`；按钮每点一次把 `key` 换成新计数以强制重播。
+- **对外接口**：`ctx.provide('rainbow-typewriter', flowApi)`，同一页面再挂 `window.__rainbowTypewriter`；方法为 `state()` / `setEnabled()` / `setStartPoint()` / `subscribe()` 与只读 `version: 1`。坐标是视口 CSS px（左上角原点），与 `shell.overlay` 画布一致。`setEnabled(false)` 优先级最高；`setEnabled(true)` 或设置了固定起点都会画线，固定起点不依赖桌宠。改接口只能向后兼容地加方法，不要改已有签名或返回值形状。
 - 资源注册必须在 `apply` 内通过 `ctx.effect` / `ctx.on` 完成并返回清理函数；factories 保持无副作用。
 - 不在组件外操作 DOM，不替换应用根节点，不向 `document.body` 追加内容；`TreeWalker`/`Range` 只用于测量自己组件内的字形位置。
 - 组件抛错会让整条 slot 变空，交付前确认渲染路径安全（`RenderGuard` 兜底为纯文本）。

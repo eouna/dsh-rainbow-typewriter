@@ -609,6 +609,86 @@ window.__ModuleLoader__.load({
      */
     const flowHost = { layer: null };
 
+    /**
+     * 对外接口：让第三方强行开/关文字传输线，或把线条起点钉在屏幕坐标上。
+     * 通过 `ctx.provide('rainbow-typewriter', api)` 暴露给其它插件；
+     * 同一页面上的普通脚本可用 `window.__rainbowTypewriter` 取到同一个对象。
+     * 坐标一律是视口 CSS 像素（左上角原点），与 shell.overlay 的画布坐标一致。
+     */
+    const FLOW_API_NAME = 'rainbow-typewriter';
+    const flowControl = { enabled: null, origin: null };
+    const flowWatchers = new Set();
+
+    function flowControlSnapshot(extra) {
+      const snapshot = {
+        enabled: flowControl.enabled,
+        origin: flowControl.origin ? { x: flowControl.origin.x, y: flowControl.origin.y } : null,
+      };
+      if (extra) {
+        for (const key of Object.keys(extra)) snapshot[key] = extra[key];
+      }
+      return snapshot;
+    }
+
+    function notifyFlowControl() {
+      const snapshot = flowControlSnapshot();
+      flowWatchers.forEach((watcher) => {
+        try {
+          watcher(snapshot);
+        } catch (error) {
+          petLog('flow watcher error: ' + (error && error.message ? error.message : String(error)));
+        }
+      });
+    }
+
+    function parseFlowPoint(point) {
+      if (point === null || point === undefined) return { ok: true, value: null };
+      const x = typeof point.x === 'number' ? point.x : Number(point.x);
+      const y = typeof point.y === 'number' ? point.y : Number(point.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return { ok: false, error: 'x and y must be finite numbers' };
+      }
+      return { ok: true, value: { x, y } };
+    }
+
+    const flowApi = {
+      version: 1,
+      /** 当前强制状态：enabled 为 true/false/null（null = 跟随设置），origin 为固定起点或 null。 */
+      state() {
+        return flowControlSnapshot();
+      },
+      /** true 强制开启、false 强制关闭、null 恢复跟随设置里的「与 DSH-PET 联动」。 */
+      setEnabled(enabled) {
+        flowControl.enabled = enabled === null || enabled === undefined ? null : Boolean(enabled);
+        notifyFlowControl();
+        return flowControlSnapshot({ ok: true });
+      },
+      /** 把线条起点固定到屏幕坐标（视口 CSS px）；传 null 恢复从桌宠出发。 */
+      setStartPoint(point) {
+        const parsed = parseFlowPoint(point);
+        if (!parsed.ok) return flowControlSnapshot({ ok: false, error: parsed.error });
+        flowControl.origin = parsed.value;
+        notifyFlowControl();
+        return flowControlSnapshot({ ok: true });
+      },
+      /** 语义化别名，便于第三方按「线条」命名调用。 */
+      setFlowEnabled(enabled) {
+        return flowApi.setEnabled(enabled);
+      },
+      /** 语义化别名：`setFlowStartPoint({ x, y })`。 */
+      setFlowStartPoint(point) {
+        return flowApi.setStartPoint(point);
+      },
+      /** 订阅 enabled / origin 变化，返回取消订阅函数。 */
+      subscribe(watcher) {
+        if (typeof watcher !== 'function') return () => {};
+        flowWatchers.add(watcher);
+        return () => {
+          flowWatchers.delete(watcher);
+        };
+      },
+    };
+
     /** 色相 → #rrggbb：与线条颜色同步，让调色盘显示当前色相。 */
     function hueToHex(hue) {
       const a = 0.95 * Math.min(0.62, 1 - 0.62);
@@ -1521,7 +1601,12 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (typing) started.current = true;
       }, [typing]);
-      const petOn = typing && link === true && petAvailable();
+      // 传输线开关分三层优先级：第三方强制（flowControl.enabled）> 固定起点 > 设置里的联动开关。
+      // 固定起点时即使没装桌宠也能画线；从宠物出发才需要桌宠可用。
+      const flowFixed = flowControl.origin !== null;
+      const flowGate =
+        flowControl.enabled === null ? flowFixed || link === true : flowControl.enabled !== false;
+      const petOn = typing && flowGate && (flowFixed || petAvailable());
       const loggedRef = React.useRef(false);
 
       React.useEffect(() => {
@@ -1564,10 +1649,11 @@ window.__ModuleLoader__.load({
       }, [typing, link]);
 
       React.useEffect(() => {
-        if (!petOn) return undefined;
+        // 起点固定在坐标上时不该把桌宠切进忙碌态，只在实际从宠物出发时联动。
+        if (!petOn || flowFixed) return undefined;
         acquirePetBusy();
         return () => releasePetBusy();
-      }, [petOn]);
+      }, [petOn, flowFixed]);
 
       // 实测吐出速度（字/秒），用来把线条落点提前到「token 抵达时文字会到的地方」。
       const rateRef = React.useRef({ at: 0, shown: 0, cps: 24 });
@@ -1595,8 +1681,10 @@ window.__ModuleLoader__.load({
           const instance = flowHost.layer;
           if (!instance) return;
           const to = lastGlyphRect(holder.current);
-          // 多只宠物时轮流出发，线条自然平摊到每一只身上。
-          const from = nextPetPoint();
+          // 起点：第三方固定了屏幕坐标就用它，否则在多只宠物间轮转。
+          const from = flowControl.origin
+            ? { x: flowControl.origin.x, y: flowControl.origin.y }
+            : nextPetPoint();
           if (!to || !from) return;
           // 落点 = 当前字右缘 + 半个字宽，再按提前字数向前预判。
           // 用户要求：同一时刻最多只有最新一根线条领先当前输出 1–3 个字位，
@@ -2747,6 +2835,29 @@ window.__ModuleLoader__.load({
 
         petTask = translate('petTask');
 
+        // 对外接口：文字传输线的开关与起点，供其它插件或页面脚本调用。
+        // 服务名与包名一致，第三方用 ctx.get('rainbow-typewriter') 取。
+        try {
+          ctx.provide(FLOW_API_NAME, flowApi);
+        } catch (error) {
+          petLog('flow api unavailable: ' + (error && error.message ? error.message : String(error)));
+        }
+        ctx.effect(() => {
+          try {
+            window.__rainbowTypewriter = flowApi;
+          } catch (error) {
+            petLog('window flow api unavailable: ' + (error && error.message ? error.message : String(error)));
+          }
+          return () => {
+            flowWatchers.clear();
+            try {
+              delete window.__rainbowTypewriter;
+            } catch {
+              window.__rainbowTypewriter = undefined;
+            }
+          };
+        });
+
         // 接管内置 assistant-step 渲染器。若目标 DSH 的内置占用优先级变化（或该槽不再支持替换），
         // 注册会抛错；这里兜住，保证插件其余部分（设置页、locale）仍能加载，只是不接管渲染。
         ctx.slots.inject('conversation.chat.node', () => {
@@ -2755,9 +2866,8 @@ window.__ModuleLoader__.load({
               {
                 name: 'conversation.chat.node',
                 key: 'assistant-step',
-                // 内置渲染器占 priority 0；keyed slot 只允许用不同。
-                // priority 遮蔽。
-// 数值最低的渲染，因此用负数接管 assistant-step。
+                // 内置渲染器占 priority 0；keyed slot 同名必须用不同优先级。
+                // 数值最低者渲染，所以用 -100 接管 assistant-step。
                 priority: -100,
               },
               MagicTypewriterAssistantView,
