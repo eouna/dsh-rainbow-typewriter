@@ -2,3 +2,6 @@ node_modules/
 *.log
 .DS_Store
 Thumbs.db
+
+# 本地发布流程（不公开）
+/PUBLISH.md
