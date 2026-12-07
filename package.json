@@ -1,0 +1,52 @@
+{
+  "name": "rainbow-typewriter",
+  "version": "0.1.0",
+  "description": "Reveals the assistant reply one character at a time with colorful particle bursts, plus settings for output speed, particle density, rainbow text and an optional DSH-PET link.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/eouna/dsh-rainbow-typewriter.git"
+  },
+  "homepage": "https://github.com/eouna/dsh-rainbow-typewriter",
+  "bugs": {
+    "url": "https://github.com/eouna/dsh-rainbow-typewriter/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "typewriter",
+    "particles"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "assets",
+    "screenshots.json",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}

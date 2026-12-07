@@ -1,0 +1,10 @@
+- [x] I added **one file** at `data/plugins/eouna__dsh-rainbow-typewriter.yml` — that single file is the whole submission.
+- [x] My repo's `package.json` declares **`dsh.bundle`** (`dsh.bundle.patch: ./cordis.patch.yml`, plus `dsh.client` for the browser half).
+- [ ] My repo is at least **1 day old** — replace this line with the creation date you see on GitHub; if it is not yet, CI re-runs by itself once the repo qualifies.
+- [x] `category: ui` — it changes how the assistant's reply is rendered in the chat, and adds a settings section.
+- [x] Description states what the plugin does, no superlatives.
+- [x] My repo has the `dsh-plugin` topic.
+
+Rainbow-Typewriter types out the assistant's Markdown reply one character at a time and emits colorful canvas particles at each new glyph. A settings section (Settings → Rainbow-Typewriter) controls the master switch, particle on/off and density (1–20 per character), a static multi-hue rainbow text mode (code keeps its theme colors), an optional fixed output speed (4–200 chars/s) for watching the animation, whether the reasoning block is rendered, and an optional DSH-PET link: the pet switches to its busy work status and a Bézier curve carries each new glyph from the pet to its slot, rotating across all mounted pets.
+
+No runtime dependencies, no build step, no postinstall, no outbound network requests: the client half only requires `react`, the Markdown renderer is self-contained (copied markup and behaviour, not imported primitives), and preferences live in `localStorage`. It does not modify any third-party plugin: the chat surface is reached by registering the public `conversation.chat.node` slot for `assistant-step` at priority `-100` (the shipped renderer is 0 and the lowest key renders), with a `RenderGuard` that falls back to plain text. Verified against DSH 0.2.2-rc.5. The optional pet link uses only dsh-pet's public read-only `petApi7340` service and its `POST /dsh-pet-7340/work-status` route; when the pet is absent the setting is greyed out and the rest works unchanged.
