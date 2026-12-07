@@ -15,7 +15,10 @@
 - `client.js` 只能 `require('react')`；`dsh.client.inject` 只表达激活顺序，不能当成模块导入。**禁止** `require` 任何 Harness 客户端包（含 `@deepseek-ai/dsh-client-ui-primitives`），需要 Markdown/图库等能力时把标记与行为抄进本文件。
 - 当前功能替换 `conversation.chat.node` 的 `assistant-step`：keyed 槽必须用不同 `priority` 遮蔽内置渲染器（内置 0，本插件 `-100`，**数值最低者渲染**）。同优先级重复注册会抛 `keyed slot "conversation.chat.node" already has an entry for key "assistant-step"`；注册已包 try/catch，失败只降级为「不接管渲染」并记日志，不能让整个插件加载失败。
 - 本插件不声明 `children` 子槽；图片块用 owner 传入的 `loadImage` 自绘缩略图，不要 `renderSlot('conversation.chat.message.images')`（未声明会被拒绝，声明了可能撞 `already declared`）。
-- 动画要能关：`prefers-reduced-motion`、非流式消息、超长文本（>9000 字符）直接渲染全文；粒子 rAF 只在有存活粒子时运行，DPR 上限 2，粒子上限 `sparkCap` 随密度放大。
+- 动画要能关：`prefers-reduced-motion`、非流式消息、超长文本（>9000 字符）直接渲染全文；但**超长保护只在挂载时就已超限时生效**——流式过程越过 9000 字不能让动画中途截断（`started` ref 标记「已经开播」，越过上限也要跑完），否则表现成「打字打到一半粒子全没、全文瞬现」。粒子 rAF 只在有存活粒子时运行，DPR 上限 2，粒子上限 `sparkCap` 随密度放大。
+- 粒子层要抗断裂：`step()` 里任何绘制异常都必须 `try/catch` 后清空、`frame=0`、记 `spark frame error`，让下一次 `emit` 能重新起帧；`emit` 发现 `layer.canvas !== canvas.current`（画布被 React 重建）要销毁旧层重建；`lastGlyphRect` 取不到矩形时从 `glyphPoint` 上次落点继续冒粒子，不能 `return` 掉整拍；每 40 次爆发记一行 `spark burst=<n> alive=<n> shown=<n>/<len> css=<w>x<h> back=<w>x<h> pt=<x>,<y>` 便于定位「粒子在哪一刻停的」。
+- 粒子画布必须显式写 CSS 尺寸（`left/top: -pad` + `width/height: calc(100% + 2*pad)`），**不能只写 `inset`**：`<canvas>` 是替换元素，只给 `inset` 时其布局尺寸会退回 `width`/`height` 属性，而 `resize()` 又拿 `clientWidth` 乘 DPR 回写属性，两者互相放大，画布几秒内就翻倍到浏览器上限（单边 `CANVAS_MAX_SIDE = 8192`）后整体失效——症状正是「粒子先有几秒、随后彻底消失」。`resize()` 还必须按 `fit = min(1, 8192/(w*ratio), 8192/(h*ratio))` 回退像素比，长回复变高时宁可略糊也不能超限。
+- 打字光标用 `caretEl` ref 直写 `style`，**不要**放进 `useState`：每拍 `setState` 会让整段 Markdown 再解析一遍，长文本时足以把主线程拖到掉帧（表现为粒子断续/消失）。
 - 设置注册为独立的 `settings.section`（`id` 与包名一致，`order: 60`，`label` 用函数以便跟随界面语言）；普通插件拿不到 Host 设置文档，偏好存 `localStorage`（键 `rainbow-typewriter:settings`，并做一次从旧键 `magic-typewriter:settings` 的迁移），设置页与渲染器共用 `subscribeSettings` 订阅，切换不刷新页面。
 - **总开关**是 `typewriter`：关闭时本插件其余开关（粒子、彩虹文字、限速、思考过程、DSH-PET、线条四项）全部 `disabled` 并显示 `masterOff` 提示，运行时同时把 `particles`/`link`/`speedOn`/`rainbow` 一律按关闭处理，并调用 `flowHost.layer.clear()` 清空在途曲线；`typewriter` 自己保持可用。
 - 粒子密度是 `particleCount`（1–20，默认 3，每个字符的粒子数）：数量超过 3 时 `particlePad()` 按 `(count-3)*10`（上限 140px）外扩画布，坐标要加上 `pad`，否则边缘粒子会被裁掉；`sparkCap` 同步放大到 `max(320, count*60)`，不能只保留 320 的硬上限。
@@ -29,6 +32,7 @@
 - 色相行用 `FlowHueRow`：左侧说明、右侧系统调色盘（`<input type="color">`，`hexToHue()` 换算成 0–360 色相）加滑杆，下方 `FlowPreview` 用与真实曲线相同的画法实时预览当前宽度/透明度/色相（彩虹模式画渐变）；`hueToHex()` / `hexToHue()` 必须保持可逆，取样颜色偏差不得超过 1°。
 - 落点要**预判但有上限**：按实测速度 `rateRef.cps`（每 120ms 用 `shown` 增量估算，6–600 字/秒）乘 `FLOW_LEAD_MS`（650ms）算出距离后，**必须夹到 1–3 个字宽**（`ahead = clamp(1, 3, round(cps*650/1000))`）。用户明确要求「同一时刻只有最新一根线条领先当前输出 1–3 个字位，其余线条不得比最右边那根更靠右」——超调会被投诉成「线条太靠前」。跨行仍按容器真实布局折回：`getComputedStyle` 取左右 `padding` 与 `line-height`，当前行放不下时先扣本行剩余字数，再按每行字数换算目标行与行内偏移，`y` 用真实行高下移并夹在容器底部。`FLOW_FLIGHT` / `FLOW_DROP` 供 `emit` 的飞行与下落时序使用，必须保持有限数字：曾经 `flight: 300,` 被注释吞掉，`token.flight` 变 `undefined`，`t = elapsed / undefined` 得 `NaN`，整条曲线静默不画。
 - UI 颜色只用主题变量 `--dsw-alias-*`；可见文案走 Client locale 服务 `ctx.locale.register(ns, {...})` + `ctx.locale.bind(ns)`，不要硬编码在组件里。
+- 设置页的「预览打字机效果」按钮复用 `TypewriterMarkdown` 并传 `fromStart: true`（`useState(fromStart ? 0 : text.length)`，聊天里挂载即全文，预览要的是从头播）；预览的 `link` 固定为 `false`，不能把桌面宠物牵进设置页；示例正文是 `PREVIEW_TEXT` 常量（约 400 字，含标题/段落/加粗/列表/引用/代码块），并且必须传 `streaming: false` + `speedOn: true`（正文一开始就完整，走流式分支会被积压步长瞬间补完），速度用 `settings.speedControl ? settings.speedCps : 40`；按钮每点一次把 `key` 换成新计数以强制重播。
 - 资源注册必须在 `apply` 内通过 `ctx.effect` / `ctx.on` 完成并返回清理函数；factories 保持无副作用。
 - 不在组件外操作 DOM，不替换应用根节点，不向 `document.body` 追加内容；`TreeWalker`/`Range` 只用于测量自己组件内的字形位置。
 - 组件抛错会让整条 slot 变空，交付前确认渲染路径安全（`RenderGuard` 兜底为纯文本）。

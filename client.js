@@ -20,6 +20,9 @@ window.__ModuleLoader__.load({
     const TICK_MS = 24;
     const MAX_ANIMATED_CHARS = 9000;
     const MAX_PARTICLES = 320;
+    // 粒子画布单边像素上限：长回复的画布会跟着正文长高，超过浏览器的画布尺寸上限
+    // 后整张画布会被丢弃（粒子直接消失），所以 resize 时按它回退像素比。
+    const CANVAS_MAX_SIDE = 8192;
     // 文字传输 token 的两段时间：先沿线飞到位，再垂直「落」到文字位置。
     // 落点预判要用它们，所以单独提成常量，别在 emit 里写死。
     const FLOW_FLIGHT = 300;
@@ -27,6 +30,23 @@ window.__ModuleLoader__.load({
     // 落点预判的时长口径：token 在途（飞行+下落）之外再多给一点余量，
     // 实测 520ms 仍偏后，按 650ms 提前量计算。
     const FLOW_LEAD_MS = 650;
+    // 设置页「预览」用的示例正文：覆盖标题、段落、加粗、列表、引用与代码块。
+    // 长度控制在 400 字上下：预览默认按 40 字/秒 播放，十秒左右能看完一轮，
+    // 又不至于因为篇幅太长让人以为卡住。
+    const PREVIEW_TEXT = [
+      '## 彩虹打字机 · 效果预览',
+      '',
+      '这段文字用来在设置页里实际播放一次打字机与粒子效果：正文逐字出现，每个新字符的位置迸出彩色粒子，**加粗**、*斜体*、`行内代码` 都不该打断节奏。',
+      '',
+      '- 列表项一：标点处同样有粒子；',
+      '- 列表项二：换行时落点连续，不跳到行首。',
+      '',
+      '> 引用块也会逐字显现。',
+      '',
+      '```js',
+      "const preview = 'typewriter';",
+      '```',
+    ].join('\n');
     // 粒子上限随设置里的「粒子数量」放大，避免调多后被 320 的硬上限截断。
     let sparkCap = MAX_PARTICLES;
     const HUES = [0, 28, 48, 92, 152, 192, 222, 268, 304, 332];
@@ -1220,69 +1240,95 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function prefersDarkScheme() {
+      try {
+        return window.matchMedia('(prefers-color-scheme: dark)').matches;
+      } catch (error) {
+        return true;
+      }
+    }
+
     function createSparkLayer(canvas) {
       const painter = canvas.getContext('2d');
       const items = [];
       let frame = 0;
       let last = 0;
       let dpr = 1;
+      // 深色主题用叠加（lighter）会有霓虹光晕；浅色主题下叠加会把颜色加到近似白色，
+      // 粒子几乎看不见，所以浅色改用正常混合。
+      let blend = prefersDarkScheme();
 
       function resize() {
         const width = canvas.clientWidth || 0;
         const height = canvas.clientHeight || 0;
         const ratio = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+        blend = prefersDarkScheme();
         if (width === 0 || height === 0) return;
-        const nextW = Math.max(1, Math.round(width * ratio));
-        const nextH = Math.max(1, Math.round(height * ratio));
-        if (canvas.width === nextW && canvas.height === nextH && dpr === ratio) return;
-        dpr = ratio;
+        // 长回复会让画布跟着正文一起变高；超过单边上限后浏览器会直接丢弃这张画布，
+        // 粒子就整体消失。这里按上限回退像素比，宁可略糊也保证画得出来。
+        const fit = Math.min(1, CANVAS_MAX_SIDE / Math.max(1, width * ratio), CANVAS_MAX_SIDE / Math.max(1, height * ratio));
+        const useRatio = Math.max(0.05, ratio * fit);
+        const nextW = Math.min(CANVAS_MAX_SIDE, Math.max(1, Math.round(width * useRatio)));
+        const nextH = Math.min(CANVAS_MAX_SIDE, Math.max(1, Math.round(height * useRatio)));
+        if (canvas.width === nextW && canvas.height === nextH && dpr === useRatio) return;
+        dpr = useRatio;
         canvas.width = nextW;
         canvas.height = nextH;
         painter.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
 
       function step(now) {
+        frame = 0;
         const dt = last === 0 ? 0.016 : Math.min(0.05, (now - last) / 1000);
         last = now;
-        painter.clearRect(0, 0, canvas.width, canvas.height);
-        painter.globalCompositeOperation = 'lighter';
-        for (let i = items.length - 1; i >= 0; i -= 1) {
-          const particle = items[i];
-          particle.life -= dt;
-          if (particle.life <= 0) {
-            items.splice(i, 1);
-            continue;
-          }
-          const k = particle.life / particle.maxLife;
-          if (particle.ring) {
-            const radius = particle.size * (0.35 + (1 - k) * 2.2);
-            painter.strokeStyle = `hsla(${particle.hue}, 96%, 68%, ${k * 0.55})`;
-            painter.lineWidth = 1.4;
+        try {
+          painter.clearRect(0, 0, canvas.width, canvas.height);
+          painter.globalCompositeOperation = blend ? 'lighter' : 'source-over';
+          for (let i = items.length - 1; i >= 0; i -= 1) {
+            const particle = items[i];
+            particle.life -= dt;
+            if (particle.life <= 0) {
+              items.splice(i, 1);
+              continue;
+            }
+            const k = particle.life / particle.maxLife;
+            if (particle.ring) {
+              const radius = Math.max(0.2, particle.size * (0.35 + (1 - k) * 2.2));
+              painter.strokeStyle = `hsla(${particle.hue}, 96%, 68%, ${k * 0.55})`;
+              painter.lineWidth = 1.4;
+              painter.beginPath();
+              painter.arc(particle.x, particle.y, radius, 0, Math.PI * 2);
+              painter.stroke();
+              continue;
+            }
+            particle.vy += 220 * dt;
+            particle.vx *= 0.965;
+            particle.vy *= 0.985;
+            particle.x += particle.vx * dt;
+            particle.y += particle.vy * dt;
+            const fade = Math.min(1, k) * particle.alpha;
+            // 外层光晕 + 内层高光，比单层圆点更“星火”。
+            painter.fillStyle = `hsla(${particle.hue}, 100%, 72%, ${fade * 0.35})`;
             painter.beginPath();
-            painter.arc(particle.x, particle.y, radius, 0, Math.PI * 2);
-            painter.stroke();
-            continue;
+            painter.arc(particle.x, particle.y, Math.max(0.2, particle.size * (0.9 + 0.9 * k)), 0, Math.PI * 2);
+            painter.fill();
+            painter.fillStyle = `hsla(${particle.hue}, 95%, ${particle.light}%, ${fade})`;
+            painter.beginPath();
+            painter.arc(particle.x, particle.y, Math.max(0.2, particle.size * (0.35 + 0.5 * k)), 0, Math.PI * 2);
+            painter.fill();
           }
-          particle.vy += 220 * dt;
-          particle.vx *= 0.965;
-          particle.vy *= 0.985;
-          particle.x += particle.vx * dt;
-          particle.y += particle.vy * dt;
-          const fade = Math.min(1, k) * particle.alpha;
-          // 外层光晕 + 内层高光，比单层圆点更“星火”。
-          painter.fillStyle = `hsla(${particle.hue}, 100%, 72%, ${fade * 0.35})`;
-          painter.beginPath();
-          painter.arc(particle.x, particle.y, particle.size * (0.9 + 0.9 * k), 0, Math.PI * 2);
-          painter.fill();
-          painter.fillStyle = `hsla(${particle.hue}, 95%, ${particle.light}%, ${fade})`;
-          painter.beginPath();
-          painter.arc(particle.x, particle.y, particle.size * (0.35 + 0.5 * k), 0, Math.PI * 2);
-          painter.fill();
+          painter.globalCompositeOperation = 'source-over';
+        } catch (error) {
+          // 单帧异常不能让整条动画链断掉：清空并允许下一次 emit 重新起帧。
+          frame = 0;
+          last = 0;
+          items.length = 0;
+          petLog('spark frame error: ' + String((error && error.message) || error));
+          return;
         }
-        painter.globalCompositeOperation = 'source-over';
-        if (items.length > 0) {
+        if (frame === 0 && items.length > 0) {
           frame = window.requestAnimationFrame(step);
-        } else {
+        } else if (items.length === 0) {
           frame = 0;
           last = 0;
         }
@@ -1333,7 +1379,13 @@ window.__ModuleLoader__.load({
         items.length = 0;
       }
 
-      return { emit, resize, destroy };
+      return {
+        emit,
+        resize,
+        destroy,
+        count: () => items.length,
+        canvas,
+      };
     }
 
     /* ------------------------------------------------------------------ *
@@ -1369,16 +1421,25 @@ window.__ModuleLoader__.load({
       return Math.min(140, Math.max(0, (value - PARTICLE_DEFAULT) * 10));
     }
 
-    function TypewriterMarkdown({ text, streaming, interrupted, labels, animate, particles, particleCount, link, speedOn, cps, rainbow }) {
-      const [shown, setShown] = React.useState(text.length);
+    function TypewriterMarkdown({ text, streaming, interrupted, labels, animate, particles, particleCount, link, speedOn, cps, rainbow, fromStart }) {
+      // fromStart：设置页预览用。聊天里挂载时文本已经完整，直接给全文；
+      // 预览要的是「从头播一遍」，所以从 0 开始。
+      // 例外：回复还在流式生成时新出现的文本块（例如工具调用之后另起的段落），
+      // 它挂载时已带着一段前缀文字，若直接给全文，前缀会「瞬间出现、没有粒子」，
+      // 看起来就像效果从中间断掉了。这类块也从 0 开始补播。
+      const [shown, setShown] = React.useState(
+        fromStart === true || streaming === true ? 0 : text.length,
+      );
       const mountedLog = React.useRef(false);
       const tailLog = React.useRef(false);
-      const [caret, setCaret] = React.useState(null);
+      const skippedLog = React.useRef(false);
+      const caretEl = React.useRef(null);
       const holder = React.useRef(null);
       const canvas = React.useRef(null);
       const lastFlow = React.useRef(0);
       const layer = React.useRef(null);
       const burst = React.useRef(0);
+      const glyphPoint = React.useRef(null);
       const reduced = React.useRef(prefersReducedMotion());
       const particlesRef = React.useRef(particles);
       particlesRef.current = particles;
@@ -1390,7 +1451,10 @@ window.__ModuleLoader__.load({
       sparkCap = Math.max(MAX_PARTICLES, countValue * 60);
       const body = typeof text === 'string' ? text : '';
       const motion = animate !== false && !reduced.current;
-      const animateable = motion && body.length <= MAX_ANIMATED_CHARS;
+      // 超长保护只在「挂载时就已经很长」的情况下生效：流式过程中越过上限，不能中途
+      // 把动画掐掉（表现为打着打着粒子突然消失、全文瞬现），已经开始的动画要跑完。
+      const started = React.useRef(fromStart === true);
+      const animateable = motion && (body.length <= MAX_ANIMATED_CHARS || started.current);
       const cpsValue =
         typeof cps === 'number' && Number.isFinite(cps) && cps > 0
           ? Math.min(SPEED_MAX, Math.max(SPEED_MIN, cps))
@@ -1415,6 +1479,8 @@ window.__ModuleLoader__.load({
         if (shown >= body.length) return undefined;
         const backlog = body.length - shown;
         let delay = TICK_MS;
+        // 长文本每拍都要重排整段 Markdown，节奏放慢一点，别把主线程压到掉帧。
+        if (body.length > 3000) delay = Math.max(delay, 32);
         let step = backlog > 400 ? Math.ceil(backlog / 8) : backlog > 120 ? 4 : backlog > 40 ? 2 : 1;
         if (slow) {
           delay = Math.max(TICK_MS, Math.round(1000 / cpsValue));
@@ -1452,6 +1518,9 @@ window.__ModuleLoader__.load({
       // 只要还有没显完的字就算「打字中」：流式、限速重放、以及流结束后的补播都算，
       // 否则补播阶段会没有粒子与传输线条。
       const typing = !interrupted && animateable && shown < body.length;
+      React.useEffect(() => {
+        if (typing) started.current = true;
+      }, [typing]);
       const petOn = typing && link === true && petAvailable();
       const loggedRef = React.useRef(false);
 
@@ -1472,6 +1541,14 @@ window.__ModuleLoader__.load({
             String(speedOn),
         );
       }, []);
+
+      React.useEffect(() => {
+        if (animateable || skippedLog.current) return;
+        skippedLog.current = true;
+        petLog(
+          'animate skipped len=' + String(body.length) + ' motion=' + String(motion) + ' max=' + String(MAX_ANIMATED_CHARS),
+        );
+      }, [animateable, body.length, motion]);
 
       React.useEffect(() => {
         if (!typing || loggedRef.current) return;
@@ -1563,23 +1640,81 @@ window.__ModuleLoader__.load({
       React.useEffect(() => {
         if (!typing || reduced.current || particlesRef.current === false) return;
         const element = holder.current;
-        const instance = layer.current;
-        if (!element || !instance) return;
+        if (!element) return;
+        let instance = layer.current;
+        if (!instance || instance.canvas !== canvas.current) {
+          // 画布被 React 重建过（例如整条消息重挂载）：旧实例的 rAF 与粒子作废，重新挂一层。
+          if (instance) instance.destroy();
+          instance = canvas.current ? createSparkLayer(canvas.current) : null;
+          layer.current = instance;
+        }
+        if (!instance) return;
+        instance.resize();
         const rect = lastGlyphRect(element);
-        if (!rect) return;
         const base = element.getBoundingClientRect();
+        let pointX;
+        let pointY;
+        if (rect) {
+          pointX = rect.left - base.left + pad + rect.width / 2;
+          pointY = rect.top - base.top + pad + rect.height / 2;
+          glyphPoint.current = { x: pointX, y: pointY };
+        } else if (glyphPoint.current) {
+          // 切到空白/块边界时取不到字形矩形：从上一个落点附近继续冒，别让粒子断档。
+          pointX = glyphPoint.current.x + 6;
+          pointY = glyphPoint.current.y;
+        } else {
+          pointX = pad + base.width * 0.5;
+          pointY = pad + base.height * 0.85;
+        }
         burst.current += 1;
-          instance.emit(
-          rect.left - base.left + pad + rect.width / 2,
-          rect.top - base.top + pad + rect.height / 2,
-          countValue,
-          burst.current % 6 === 0,
-        );
-        setCaret({
-          left: rect.right - base.left + 1,
-          top: rect.top - base.top,
-          height: Math.max(12, rect.height),
-        });
+        instance.emit(pointX, pointY, countValue, burst.current % 6 === 0);
+        if (burst.current % 40 === 0) {
+          petLog(
+            'spark burst=' +
+              String(burst.current) +
+              ' alive=' +
+              String(instance.count()) +
+              ' shown=' +
+              String(shown) +
+              '/' +
+              String(body.length) +
+              ' css=' +
+              String(canvas.current ? canvas.current.clientWidth : -1) +
+              'x' +
+              String(canvas.current ? canvas.current.clientHeight : -1) +
+              ' back=' +
+              String(canvas.current ? canvas.current.width : -1) +
+              'x' +
+              String(canvas.current ? canvas.current.height : -1) +
+              ' pt=' +
+              String(Math.round(pointX)) +
+              ',' +
+              String(Math.round(pointY)) +
+              ' lay=' +
+              String(instance.canvas ? instance.canvas.width : -1) +
+              'x' +
+              String(instance.canvas ? instance.canvas.height : -1),
+          );
+        }
+        if (rect) {
+          // 光标用直写样式，不放进 state：每次 setState 会让整段 Markdown 再解析一遍，
+          // 长文本时足以把主线程拖到掉帧。样式全部直写，React 不再托管这个 span。
+          const caret = caretEl.current;
+          if (caret) {
+            Object.assign(caret.style, {
+              position: 'absolute',
+              width: '2px',
+              borderRadius: '1px',
+              background: 'var(--dsw-alias-brand-primary)',
+              boxShadow: '0 0 6px var(--dsw-alias-brand-primary)',
+              pointerEvents: 'none',
+              zIndex: '2',
+              left: Math.round(rect.right - base.left + 1) + 'px',
+              top: Math.round(rect.top - base.top) + 'px',
+              height: Math.max(12, Math.round(rect.height)) + 'px',
+            });
+          }
+        }
       }, [shown, typing, countValue, pad]);
 
       if (!typing) {
@@ -1597,7 +1732,12 @@ window.__ModuleLoader__.load({
             'aria-hidden': true,
             style: {
               position: 'absolute',
-              inset: -pad,
+              // 必须显式给 CSS 尺寸：canvas 是替换元素，只写 `inset` 时布局尺寸会退回
+              // 固有尺寸 300×150，粒子只能画在正文左上角那一小块，正文一长就「看不见」了。
+              left: -pad,
+              top: -pad,
+              width: `calc(100% + ${pad * 2}px)`,
+              height: `calc(100% + ${pad * 2}px)`,
               pointerEvents: 'none',
               zIndex: 1,
             },
@@ -1619,28 +1759,15 @@ window.__ModuleLoader__.load({
           'aria-hidden': true,
           style: {
             position: 'absolute',
-            inset: -pad,
+            left: -pad,
+            top: -pad,
+            width: `calc(100% + ${pad * 2}px)`,
+            height: `calc(100% + ${pad * 2}px)`,
             pointerEvents: 'none',
             zIndex: 1,
           },
         }),
-        caret
-          ? h('span', {
-              'aria-hidden': true,
-              style: {
-                position: 'absolute',
-                left: caret.left,
-                top: caret.top,
-                width: 2,
-                height: caret.height,
-                borderRadius: 1,
-                background: 'var(--dsw-alias-brand-primary)',
-                boxShadow: '0 0 6px var(--dsw-alias-brand-primary)',
-                pointerEvents: 'none',
-                zIndex: 2,
-              },
-            })
-          : null,
+        h('span', { 'aria-hidden': true, ref: caretEl }),
       );
     }
 
@@ -2199,6 +2326,12 @@ window.__ModuleLoader__.load({
       const petInstalled = petAvailable();
       // 打字机效果是总开关：关掉它，本插件其余设置全部置灰、所有效果停用。
       const masterOn = settings.typewriter;
+      // 预览区每点一次「重新播放」就换一个 key，强制 TypewriterMarkdown 从头再来。
+      const [preview, setPreview] = React.useState(0);
+      const labels = React.useMemo(
+        () => ({ copy: t('copy'), copied: t('copied'), code: t('code') }),
+        [t],
+      );
       return h(
         'div',
         { style: { padding: '4px 2px', maxWidth: 640 } },
@@ -2341,6 +2474,69 @@ window.__ModuleLoader__.load({
         ),
         h(
           'div',
+          { style: { marginTop: 12, display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' } },
+          h(
+            'button',
+            {
+              type: 'button',
+              disabled: !masterOn,
+              onClick: () => setPreview((count) => (count === 0 ? 1 : count + 1)),
+              style: {
+                border: '1px solid var(--dsw-alias-border-l1)',
+                borderRadius: 6,
+                padding: '5px 12px',
+                fontSize: 12,
+                color: masterOn ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                background: 'var(--dsw-alias-bg-layer-1)',
+                cursor: masterOn ? 'pointer' : 'not-allowed',
+                opacity: masterOn ? 1 : 0.5,
+              },
+            },
+            preview === 0 ? t('previewStart') : t('previewReplay'),
+          ),
+          h(
+            'span',
+            { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)' } },
+            masterOn ? t('previewHint') : t('masterOff'),
+          ),
+        ),
+        preview > 0
+          ? h(
+              'div',
+              {
+                style: {
+                  marginTop: 10,
+                  borderRadius: 10,
+                  border: '1px solid var(--dsw-alias-border-l2)',
+                  background: 'var(--dsw-alias-bg-base)',
+                  padding: '12px 14px',
+                  maxHeight: 320,
+                  overflow: 'auto',
+                  fontSize: 13,
+                  lineHeight: 1.75,
+                },
+              },
+              // 预览只演示打字机与粒子：link 固定 false，避免把桌面宠物也牵进设置页。
+              // 预览正文一开始就是完整的，不能走「流式」分支（否则积压步长会瞬间补完），
+              // 所以固定 streaming:false + speedOn:true，按 40 字/秒（或用户设定）稳定播放。
+              h(TypewriterMarkdown, {
+                key: preview,
+                fromStart: true,
+                text: PREVIEW_TEXT,
+                streaming: false,
+                labels,
+                animate: masterOn,
+                particles: masterOn && settings.particles,
+                particleCount: settings.particleCount,
+                link: false,
+                speedOn: true,
+                cps: settings.speedControl ? settings.speedCps : 40,
+                rainbow: settings.rainbowText,
+              }),
+            )
+          : null,
+        h(
+          'div',
           {
             style: {
               display: 'flex',
@@ -2426,6 +2622,9 @@ window.__ModuleLoader__.load({
         settingsFoot: '修改立即生效，无需刷新页面；关闭「打字机效果」会停用本插件全部效果并置灰其余开关。',
         masterOff: '先开启上面的「打字机效果」，其余设置才可使用。',
         resetSettings: '恢复默认设置',
+        previewStart: '预览打字机效果',
+        previewReplay: '重新播放',
+        previewHint: '用一段预填的示例文字，在设置页里实际播放一次打字机与粒子效果（不发送消息、不牵桌面宠物）。',
       },
       en: {
         copy: 'Copy',
@@ -2469,6 +2668,9 @@ window.__ModuleLoader__.load({
         settingsFoot: 'Changes apply immediately; turning off the typewriter disables every other effect and greys out these switches.',
         masterOff: 'Turn on the typewriter effect above to use the other settings.',
         resetSettings: 'Reset to defaults',
+        previewStart: 'Preview typewriter',
+        previewReplay: 'Replay',
+        previewHint: 'Play the typewriter and particle effects with pre-filled sample text right here, without sending a message or involving the desktop pet.',
       },
     };
 
