@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
     const SETTINGS_DEFAULTS = {
       typewriter: true,
       particles: true,
-      particleCount: 3,
+      particleCount: 10,
       reasoning: true,
       petLink: false,
       // 是否由用户亲手拨过联动开关。改名后旧键迁移过来的设置没有这个标记，
@@ -80,8 +80,14 @@ window.__ModuleLoader__.load({
       flowRainbow: true,
       flowHue: 200,
       flowWidth: 6,
-      flowOpacity: 85,
+      flowOpacity: 40,
       rainbowText: false,
+      // 默认开启：系统开了「减少动画」时也照常播放，避免「只有彩虹文字、没有粒子和打字机」。
+      // 想尊重系统无障碍设置的用户可以在设置里关掉这一项。
+      forceMotion: true,
+      // 用户是否亲手拨过「忽略系统减少动画」。默认开启后，旧安装里可能存着 false，
+      // 只有真正拨过这一项才沿用存储值，否则回到新默认，避免老用户被旧值挡住。
+      forceMotionTouched: false,
     };
     const SPEED_MIN = 4;
     const SPEED_MAX = 200;
@@ -90,10 +96,12 @@ window.__ModuleLoader__.load({
     const FLOW_WIDTH_MAX = 14;
     const FLOW_OPACITY_MIN = 35;
     const FLOW_OPACITY_MAX = 100;
-    // 每个字符喷出的粒子数：默认 3，和旧版每字 2–4 个的观感一致。
+    // 每个字符喷出的粒子数：默认 10，密度明显高于旧版（旧版每字 2–4 个）。
+    // 外扩画布仍以 3 为基准计算，保证默认密度在边缘也不被裁切。
     const PARTICLE_MIN = 1;
     const PARTICLE_MAX = 20;
-    const PARTICLE_DEFAULT = 3;
+    const PARTICLE_DEFAULT = 10;
+    const PARTICLE_PAD_BASE = 3;
     const NUMERIC_BOUNDS = {
       speedCps: [SPEED_MIN, SPEED_MAX],
       flowHue: [0, 360],
@@ -122,6 +130,9 @@ window.__ModuleLoader__.load({
         // 旧格式没有 petLinkTouched：若旧值明确存过 petLink=false，说明用户可能主动关过，
         // 但改名迁移不该让联动永久失效——只在用户真正拨过开关后才算「表过态」。
         if (typeof parsed.petLinkTouched === 'boolean') next.petLinkTouched = parsed.petLinkTouched;
+        // forceMotion 默认改成开启：旧安装没存过 touched 标记时，一律回到新默认 true。
+        if (typeof parsed.forceMotionTouched === 'boolean') next.forceMotionTouched = parsed.forceMotionTouched;
+        if (next.forceMotionTouched !== true) next.forceMotion = true;
         for (const [key, [min, max]] of Object.entries(NUMERIC_BOUNDS)) {
           if (typeof parsed[key] === 'number' && Number.isFinite(parsed[key])) {
             next[key] = Math.min(max, Math.max(min, Math.round(parsed[key])));
@@ -144,6 +155,10 @@ window.__ModuleLoader__.load({
     }
 
     function updateSettings(patch) {
+      // 拨动「忽略系统减少动画」即视为用户表态，之后不再被新默认值覆盖。
+      if (patch && Object.prototype.hasOwnProperty.call(patch, 'forceMotion')) {
+        patch = { ...patch, forceMotionTouched: true };
+      }
       settingsState = { ...settingsState, ...patch };
       try {
         window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settingsState));
@@ -166,6 +181,29 @@ window.__ModuleLoader__.load({
         return subscribeSettings(setValue);
       }, []);
       return value;
+    }
+
+    /**
+     * 清除本插件写在本机浏览器里的全部偏好：当前键、改名前的旧键都删掉，
+     * 内存状态回到默认值（不写回 localStorage，所以下次启动仍是干净的默认值）。
+     */
+    function clearSettingsCache() {
+      for (const key of [SETTINGS_KEY, 'magic-typewriter:settings']) {
+        try {
+          window.localStorage.removeItem(key);
+        } catch {
+          /* 存储不可用时忽略，内存状态照样复位 */
+        }
+      }
+      settingsState = { ...SETTINGS_DEFAULTS };
+      for (const listener of Array.from(settingsListeners)) {
+        try {
+          listener(settingsState);
+        } catch {
+          /* 单个订阅者失败不影响其它订阅者 */
+        }
+      }
+      petLog('settings cache cleared');
     }
 
     /* ------------------------------------------------------------------ *
@@ -299,18 +337,19 @@ window.__ModuleLoader__.load({
      * 多只宠物同时在场时，文字包会按顺序轮流从每一只出发，线条自然平分。
      */
     function petPoints() {
-      const api = petService();
-      if (!api || typeof api.pose !== 'function') return [];
       const points = [];
-      for (const id of petIds()) {
-        let pose = null;
-        try {
-          pose = api.pose(id);
-        } catch {
-          pose = null;
+      const api = petService();
+      if (api && typeof api.pose === 'function') {
+        for (const id of petIds()) {
+          let pose = null;
+          try {
+            pose = api.pose(id);
+          } catch {
+            pose = null;
+          }
+          if (!pose || typeof pose.x !== 'number' || typeof pose.y !== 'number') continue;
+          points.push({ id, x: pose.x * window.innerWidth, y: pose.y * window.innerHeight });
         }
-        if (!pose || typeof pose.x !== 'number' || typeof pose.y !== 'number') continue;
-        points.push({ id, x: pose.x * window.innerWidth, y: pose.y * window.innerHeight });
       }
       return points;
     }
@@ -1489,8 +1528,8 @@ window.__ModuleLoader__.load({
     };
 
     /**
-     * 粒子数量超过默认值后，飞溅半径变大；画布比正文容器外扩一圈，避免粒子在边缘被裁掉。
-     * 默认数量（3）保持原尺寸，不改变现有观感。
+     * 粒子数量超过基准值后，飞溅半径变大；画布比正文容器外扩一圈，避免粒子在边缘被裁掉。
+     * 基准是 3（不是当前默认值 10）：默认密度也要留出外扩空间。
      * @param count - 每字粒子数。
      * @returns 外扩像素。
      */
@@ -1498,10 +1537,10 @@ window.__ModuleLoader__.load({
       const value = Number.isFinite(count)
         ? Math.min(PARTICLE_MAX, Math.max(PARTICLE_MIN, Math.round(count)))
         : PARTICLE_DEFAULT;
-      return Math.min(140, Math.max(0, (value - PARTICLE_DEFAULT) * 10));
+      return Math.min(140, Math.max(0, (value - PARTICLE_PAD_BASE) * 10));
     }
 
-    function TypewriterMarkdown({ text, streaming, interrupted, labels, animate, particles, particleCount, link, speedOn, cps, rainbow, fromStart }) {
+    function TypewriterMarkdown({ text, streaming, interrupted, labels, animate, particles, particleCount, link, speedOn, cps, rainbow, fromStart, forceMotion }) {
       // fromStart：设置页预览用。聊天里挂载时文本已经完整，直接给全文；
       // 预览要的是「从头播一遍」，所以从 0 开始。
       // 例外：回复还在流式生成时新出现的文本块（例如工具调用之后另起的段落），
@@ -1530,7 +1569,7 @@ window.__ModuleLoader__.load({
       const pad = particlePad(countValue);
       sparkCap = Math.max(MAX_PARTICLES, countValue * 60);
       const body = typeof text === 'string' ? text : '';
-      const motion = animate !== false && !reduced.current;
+      const motion = animate !== false && (forceMotion === true || !reduced.current);
       // 超长保护只在「挂载时就已经很长」的情况下生效：流式过程中越过上限，不能中途
       // 把动画掐掉（表现为打着打着粒子突然消失、全文瞬现），已经开始的动画要跑完。
       const started = React.useRef(fromStart === true);
@@ -1620,6 +1659,8 @@ window.__ModuleLoader__.load({
             String(streaming) +
             ' animate=' +
             String(animate) +
+            ' motion=' +
+            String(motion) +
             ' particles=' +
             String(particles) +
             ' speed=' +
@@ -2087,6 +2128,7 @@ window.__ModuleLoader__.load({
               speedOn: masterOn && settings.speedControl,
               cps: settings.speedCps,
               rainbow: masterOn && settings.rainbowText,
+              forceMotion: settings.forceMotion,
             }),
           );
         } else if (block.kind === 'reasoning') {
@@ -2485,6 +2527,13 @@ window.__ModuleLoader__.load({
             onChange: (value) => updateSettings({ rainbowText: value }),
           }),
           h(SettingsRow, {
+            title: t('forceMotion'),
+            hint: t('forceMotionHint'),
+            checked: settings.forceMotion,
+            disabled: !masterOn,
+            onChange: (value) => updateSettings({ forceMotion: value }),
+          }),
+          h(SettingsRow, {
             title: t('speed'),
             hint: t('speedHint'),
             checked: settings.speedControl,
@@ -2516,6 +2565,22 @@ window.__ModuleLoader__.load({
             disabled: !masterOn || !petInstalled,
             onChange: (value) => updateSettings({ petLink: value, petLinkTouched: true }),
           }),
+          h(
+            'div',
+            {
+              style: {
+                margin: '2px 0 12px',
+                padding: '8px 10px',
+                borderRadius: 8,
+                borderLeft: '3px solid var(--dsw-alias-state-warn-primary)',
+                background: 'var(--dsw-alias-bg-layer-2)',
+                color: 'var(--dsw-alias-state-warn-primary)',
+                fontSize: 12,
+                lineHeight: 1.7,
+              },
+            },
+            t('petDesktopUnsupported'),
+          ),
           petInstalled
             ? h(SettingsSliderRow, {
                 title: t('flowWidth'),
@@ -2629,6 +2694,8 @@ window.__ModuleLoader__.load({
             style: {
               display: 'flex',
               justifyContent: 'flex-end',
+              alignItems: 'center',
+              gap: 8,
               marginTop: 12,
             },
           },
@@ -2652,6 +2719,24 @@ window.__ModuleLoader__.load({
               },
             },
             t('resetSettings'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              title: t('clearCacheHint'),
+              onClick: clearSettingsCache,
+              style: {
+                border: '1px solid var(--dsw-alias-border-l1)',
+                borderRadius: 6,
+                padding: '4px 10px',
+                fontSize: 12,
+                color: 'var(--dsw-alias-label-secondary)',
+                background: 'transparent',
+                cursor: 'pointer',
+              },
+            },
+            t('clearCache'),
           ),
         ),
         h(
@@ -2684,10 +2769,13 @@ window.__ModuleLoader__.load({
         particles: '彩色粒子',
         particlesHint: '每个新字符出现时喷出粒子；关闭可减少视觉干扰。',
         particleCount: '粒子数量',
-        particleCountHint: '每个字符喷出的粒子数，默认 3；数值越大越绚丽，画布会自动向外扩，避免边缘粒子被裁掉。',
+        particleCountHint: '每个字符喷出的粒子数，默认 10；数值越大越绚丽，画布会自动向外扩，避免边缘粒子被裁掉。',
         particleUnit: '个',
         rainbowText: '彩虹文字',
         rainbowTextHint: '让回复正文本身呈现静态的多色彩虹渐变；代码与代码块保持原样，默认关闭。',
+        forceMotion: '忽略系统减少动画',
+        forceMotionHint:
+          '默认开启：即使系统开启了「减少动画」，打字机与粒子也照常播放；关掉后恢复按系统无障碍设置停用（彩虹文字不受影响）。',
         speed: '限制输出速度',
         speedHint: '开启后不论模型输出多快，都按设定速度逐字显现，方便观察打字动画。',
         speedValue: '速度',
@@ -2697,6 +2785,8 @@ window.__ModuleLoader__.load({
         petLink: '与 DSH-PET 联动',
         petLinkHint: '输出时让桌宠切到「工作状态-忙碌点按」，并从宠物位置牵一条贝塞尔曲线，把文字送到最新字符处。',
         petMissing: '未检测到 DSH-PET：安装并启用桌宠后，这个开关才可用。',
+        petDesktopUnsupported:
+          '注意：暂不支持 DSH-PET 的桌面模式。线条只会从网页内嵌的宠物出发；桌面上独立显示的宠物不参与联动。',
         petTask: '正在输出回复',
         flowWidth: '线条宽度',
         flowOpacity: '线条不透明度',
@@ -2710,6 +2800,8 @@ window.__ModuleLoader__.load({
         settingsFoot: '修改立即生效，无需刷新页面；关闭「打字机效果」会停用本插件全部效果并置灰其余开关。',
         masterOff: '先开启上面的「打字机效果」，其余设置才可使用。',
         resetSettings: '恢复默认设置',
+        clearCache: '清理本地缓存',
+        clearCacheHint: '删除本插件保存在本机浏览器里的全部偏好（含改名前的旧键），并恢复默认值。',
         previewStart: '预览打字机效果',
         previewReplay: '重新播放',
         previewHint: '用一段预填的示例文字，在设置页里实际播放一次打字机与粒子效果（不发送消息、不牵桌面宠物）。',
@@ -2729,10 +2821,13 @@ window.__ModuleLoader__.load({
         particles: 'Colorful particles',
         particlesHint: 'Burst particles at each new character; turn off to reduce visual noise.',
         particleCount: 'Particle count',
-        particleCountHint: 'Particles burst per character, default 3; higher values look denser and the canvas expands outward so edge sparks are not clipped.',
+        particleCountHint: 'Particles burst per character, default 10; higher values look denser and the canvas expands outward so edge sparks are not clipped.',
         particleUnit: 'pcs',
         rainbowText: 'Rainbow text',
         rainbowTextHint: 'Tint the reply text with a static multi-hue rainbow gradient; code and code blocks keep the normal theme color. Off by default.',
+        forceMotion: 'Ignore reduced motion',
+        forceMotionHint:
+          'On by default: the typewriter and particles keep playing even when the system asks for reduced motion. Turn it off to follow the system accessibility setting again (rainbow text is unaffected).',
         speed: 'Limit output speed',
         speedHint: 'Reveal the reply at the selected speed no matter how fast the model streams, so the animation is easy to watch.',
         speedValue: 'Speed',
@@ -2743,6 +2838,8 @@ window.__ModuleLoader__.load({
         petLinkHint:
           'While replying, put the desktop pet into its "working" animation and fly characters along a Bézier curve from the pet to the newest glyph.',
         petMissing: 'DSH-PET not detected: install and enable the desktop pet to use this switch.',
+        petDesktopUnsupported:
+          'Note: DSH-PET desktop mode is not supported yet. Lines only start from pets embedded in the page; pets shown in their own desktop window are ignored.',
         petTask: 'Typing a reply',
         flowWidth: 'Line width',
         flowOpacity: 'Line opacity',
@@ -2756,6 +2853,8 @@ window.__ModuleLoader__.load({
         settingsFoot: 'Changes apply immediately; turning off the typewriter disables every other effect and greys out these switches.',
         masterOff: 'Turn on the typewriter effect above to use the other settings.',
         resetSettings: 'Reset to defaults',
+        clearCache: 'Clear local cache',
+        clearCacheHint: 'Delete every preference this plugin saved in this browser (including the pre-rename key) and go back to the defaults.',
         previewStart: 'Preview typewriter',
         previewReplay: 'Replay',
         previewHint: 'Play the typewriter and particle effects with pre-filled sample text right here, without sending a message or involving the desktop pet.',
@@ -2781,7 +2880,9 @@ window.__ModuleLoader__.load({
             ' speed=' +
             String(settingsState.speedControl) +
             ' rainbow=' +
-            String(settingsState.rainbowText),
+            String(settingsState.rainbowText) +
+            ' motion=' +
+            String(settingsState.forceMotion),
         );
         ctx.effect(() => ctx.locale.register(NS, DICTIONARIES));
 

@@ -1,6 +1,6 @@
 {
   "name": "rainbow-typewriter",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reveals the assistant reply one character at a time with colorful particle bursts, plus settings for output speed, particle density, rainbow text and an optional DSH-PET link.",
   "license": "MIT",
   "type": "module",
@@ -46,7 +46,9 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   }
 }
